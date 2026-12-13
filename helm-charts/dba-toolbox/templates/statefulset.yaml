@@ -33,6 +33,10 @@ spec:
         checksum/extra-objects: {{ toYaml .Values.extraObjects | sha256sum | quote }}
         checksum/ca-bundle: {{ printf "%s/%s" .Values.caBundle (toYaml .Values.caSources) | sha256sum | quote }}
     spec:
+      automountServiceAccountToken: {{ .Values.automation.enabled }}
+      {{- if .Values.automation.enabled }}
+      serviceAccountName: {{ include "dba-toolbox.fullname" . }}-automation
+      {{- end }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       containers:
@@ -44,6 +48,10 @@ spec:
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
             - name: HOME
               value: {{ printf "%s/home" .Values.persistence.config.mountPath | quote }}
             - name: MC_CONFIG_DIR
@@ -54,10 +62,12 @@ spec:
               value: {{ printf "%s/home/.pgpass" .Values.persistence.config.mountPath | quote }}
             - name: S3_BUCKETS_FILE
               value: {{ printf "%s/home/.s3-buckets" .Values.persistence.config.mountPath | quote }}
+            {{- with .Values.postgresSslRootCert }}
+            - name: PGSSLROOTCERT
+              value: {{ . | quote }}
+            {{- end }}
             {{- if $caEnabled }}
             - name: SSL_CERT_FILE
-              value: /etc/ssl/certs/ca-certificates.crt
-            - name: PGSSLROOTCERT
               value: /etc/ssl/certs/ca-certificates.crt
             {{- end }}
             {{- $root := . }}

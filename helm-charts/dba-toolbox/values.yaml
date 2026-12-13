@@ -18,6 +18,21 @@ caSources: []
 #     name: partner-root-ca
 #     key: partner.crt
 
+# This path has no certificate by default, so sslmode=require can use TLS
+# without verifying the server. Set it to /etc/ssl/certs/ca-certificates.crt
+# to use the system bundle, or to "" to use libpq's default root file lookup.
+postgresSslRootCert: /etc/dba-toolbox/postgres-root.crt
+
+# Each namespace grants discovery of operator clusters and access to the named Secrets.
+automation:
+  enabled: false
+  namespaces: {}
+  # namespaces:
+  #   databases:
+  #     secrets: [crunchy-pguser-app, cnpg-app]
+  #     cnpgPlugin: true
+  #     pitrRestore: false # enable narrowly scoped creation of new cluster CRs
+
 service:
   port: 8080
 

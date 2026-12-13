@@ -12,6 +12,7 @@ Kubernetes dynamically provisions the `/work` volume through the
 - `bash`
 - `mc` / `mcli`, the MinIO client
 - `psql`, `pg_dump`, and other PostgreSQL client tools
+- `kubectl` and the `dba-toolbox` automation commands
 - `tar`, `gzip`, `coreutils`, and timezone data
 
 The `gzip` and `gunzip` commands are provided by Alpine's BusyBox applets;
@@ -107,8 +108,8 @@ When configured, the chart:
   into the writable `$MC_CONFIG_DIR/certs/CAs` directory as the application user;
 - runs `update-ca-certificates` during container startup as the unprivileged
   `backup` user, updating the writable `/etc/ssl/certs` directory; and
-- sets `SSL_CERT_FILE` and PostgreSQL's `PGSSLROOTCERT` to the regenerated
-  `/etc/ssl/certs/ca-certificates.crt` bundle.
+- sets `SSL_CERT_FILE` to the regenerated `/etc/ssl/certs/ca-certificates.crt`
+  bundle.
 
 Example:
 
@@ -189,6 +190,7 @@ Optional per PostgreSQL connection:
 ```text
 POSTGRES_<N>_PORT     # defaults to 5432
 POSTGRES_<N>_SSLMODE  # omitted unless set
+POSTGRES_<N>_SSLROOTCERT  # optional CA file for field-based connections
 ```
 
 Example:
@@ -223,6 +225,25 @@ Use the services inside the pod:
 psql service=app
 pg_dump service=analytics --format=custom --file=/work/analytics.dump
 ```
+
+Set `POSTGRES_<N>_SSLMODE=require` for a PostgreSQL service that needs TLS
+without server certificate verification. For a one-off connection, pass the
+mode in the connection string.
+
+```sh
+psql 'host=postgres.example.com dbname=app user=backup sslmode=require'
+pg_dump 'host=postgres.example.com dbname=app user=backup sslmode=require' \
+  --format=custom --file=/work/app.dump
+```
+
+The chart sets `PGSSLROOTCERT` to `/etc/dba-toolbox/postgres-root.crt`, a path
+with no certificate by default. With `sslmode=require`, libpq checks the
+certificate chain if a root CA file exists at the selected path. Set
+`postgresSslRootCert: /etc/ssl/certs/ca-certificates.crt` in the Helm values
+to use the system bundle for PostgreSQL, or set `postgresSslRootCert: ""` to
+use libpq's default `~/.postgresql/root.crt` lookup. For a one-off connection
+that needs certificate and hostname verification, use `sslmode=verify-full`
+with `sslrootcert=/etc/ssl/certs/ca-certificates.crt`.
 
 ## Deploy
 
@@ -422,7 +443,15 @@ POSTGRES_<N>_DATABASE    required
 POSTGRES_<N>_USER       required
 POSTGRES_<N>_PASSWORD   required
 POSTGRES_<N>_SSLMODE    optional
+POSTGRES_<N>_SSLROOTCERT optional CA file for field-based connections
 ```
+
+For PostgreSQL connections configured with individual fields, set
+`connections.postgres.<name>.sslmode: require` to require TLS. MinIO can use
+`caBundle` or `caSources` alongside this setting. To verify a specific
+PostgreSQL service using the system bundle, set its `sslmode: verify-full`
+and `sslrootcert: /etc/ssl/certs/ca-certificates.crt`. The per-service CA path
+takes precedence over `postgresSslRootCert`.
 
 For native Secret-backed PostgreSQL values, use this structure:
 
@@ -617,3 +646,239 @@ Security Admission profile.
 
 If any indexed connection is missing a required variable, startup fails and the
 missing key is logged.
+
+## Kubernetes database automation
+
+The image includes PostgreSQL 19 clients from Alpine 3.25 and the AIStor Client
+11.0.0-edge. The build verifies the MinIO binary checksum for each architecture.
+The usual MinIO alias configuration, bucket mapping file, and system CA store
+also apply to the backup command.
+
+Enable automation in Helm and list the credential Secrets the toolbox may read
+in each database namespace.
+
+```yaml
+automation:
+  enabled: true
+  namespaces:
+    databases:
+      secrets:
+        - source-pguser-source
+        - target-app
+        - target-postgres
+```
+
+The toolbox ServiceAccount can list Crunchy and CNPG cluster resources in those
+namespaces and read the named Secrets. Use an interactive toolbox shell to pick
+a cluster and database, or pass the flags for unattended execution. By default,
+the utilities look in the toolbox namespace. Use `--namespace` for a shared
+database namespace or `--source-namespace` and `--target-namespace` when they
+differ. The commands display a preview and require confirmation or `--apply`.
+Kubernetes grants access to credentials. The selected database login determines
+what the command may do in PostgreSQL.
+
+The image also includes the official `kubectl cnpg` plugin, pinned to 1.31.0.
+With automation enabled, the configured namespace Roles allow CNPG status,
+switchover, and backup requests. `cnpg destroy` and other PVC or Secret
+destructive operations are not granted. The entrypoint configures the mounted
+ServiceAccount token for both the toolbox and `kubectl cnpg` commands. Set
+`cnpgPlugin: false` under a namespace to omit the plugin-specific permissions.
+Set `pitrRestore: true` to allow creation of a new CNPG or Crunchy cluster
+resource for operator-native point-in-time recovery; this does not grant delete
+or update access to existing cluster resources.
+
+All four routes use the same migration engine.
+
+- `crunchy_to_crunchy`
+- `crunchy_to_cnpg`
+- `cnpg_to_cnpg`
+- `cnpg_to_crunchy`
+
+For example, preview a move from `public` on Crunchy into `orders` on CNPG.
+
+```sh
+crunchy_to_cnpg --namespace databases \
+  --source-cluster source --source-database source \
+  --target-cluster target --target-secret target-postgres --target-database app \
+  --source-schema public --target-schema orders --owner app
+```
+
+Migrations take a full logical database dump. This carries all non-system
+application schemas, tables and data, sequences, views, indexes, constraints,
+triggers, types, and non-extension functions, procedures, and aggregates.
+Before restore, the utility compares the source routine count with routine
+entries in the archive and stops if they do not match. Large objects are included
+in this full-database path.
+
+For schema remapping, provide both `--source-schema` and `--target-schema`.
+The utility renames that schema in a clean staging database, while preserving
+the other application schemas and their dependencies in the full dump. A
+source-schema by itself is rejected because schema-filtered dumps can omit
+cross-schema dependencies. For an in-database table move, use `migrate_schema`.
+The destination schema name must be unused.
+
+Every migration runs a read-only preflight before dumping and refuses to merge
+into a populated target database. Missing or mismatched extensions, older target
+PostgreSQL, unavailable procedural languages, foreign tables, replication
+publications/subscriptions, unhandled security labels, non-superuser event
+triggers, and native C routines stop the operation before the target is changed.
+For schema remapping, `--extensions` must list every non-`plpgsql` extension in
+the source, installed at the same version and schema on the target; the utility
+recreates these in its staging database. Extension-owned objects and their
+configuration data are intentionally excluded, so custom edits to extension
+member functions are not carried. Review the extension package and its data
+separately.
+
+The restore runs in a single transaction, so a PostgreSQL restore error rolls
+back rather than leaving a partially populated target. The preflight calls out
+database settings, roles, ACLs, tablespace placement, and replication settings
+that are intentionally not copied; those need an explicit target-side plan.
+Schema remapping stops for SQL/PLpgSQL routines with textual bodies because
+PostgreSQL cannot reliably rewrite names embedded in routine text. Configure
+applications to use qualified names after a schema rename. The toolbox leaves
+configured search paths at their existing defaults.
+
+For either operator, `migrate_schema` moves tables inside one database. Use
+`--tables '*'` for all application tables in the source schema. The command
+moves PostgreSQL-owned indexes and sequences with their tables and supports
+`--owner` for transferring table ownership.
+
+For a whole-schema move across databases, supply the `--target-operator`,
+`--target-cluster`, and `--target-database` flags along with both schema names.
+
+```sh
+migrate_schema --namespace databases --source-operator cnpg \
+  --source-cluster target --source-database app \
+  --source-schema public --target-schema orders --tables order_items,customers
+```
+
+`deleting_role` requires a successor owner and a database administrator Secret
+with access to the affected databases. It protects operator-managed roles.
+Ownership and grant cleanup commits per database, so a failed run reports the
+database where it stopped and leaves the role in place.
+
+```sh
+deleting_role --namespace databases --source-operator cnpg \
+  --source-cluster target --source-secret target-postgres --source-database postgres \
+  --role retired_app --owner app
+```
+
+`backup` uses a regular PostgreSQL custom-format dump and the configured bucket
+for the selected MinIO alias. Specify `--bucket` to override the mapping. The
+utility verifies the uploaded archive by reading it back and comparing SHA-256,
+then uploads a checksum file and reports the local backup path.
+
+Full backups preserve extension definitions and configuration data. A restore
+environment needs the source extensions and any required preload settings, such
+as `pgaudit` in `shared_preload_libraries`.
+
+```sh
+backup --namespace databases --source-operator crunchy \
+  --source-cluster source --source-database source --alias primary-s3 --apply
+```
+
+### Restore, preflight, verification, inventory, and maintenance
+
+`list_backups` lists logical dump archives under the configured alias, bucket,
+and prefix, newest first. `restore_backup` uses the same listing and prompts you
+to choose an archive when `--backup-object` is omitted. You can scope the list
+with `--alias`, `--bucket`, and `--prefix`; no manual download is needed. For
+unattended use, pass `--backup-object alias/bucket/path.dump` explicitly.
+
+Restore downloads the custom-format dump directly from S3 inside the utility
+and restores it into a **new database**. The target credential needs
+`CREATEDB`. Existing databases are never replaced. `--test-restore` creates a
+temporary database, restores and checks it, then drops that temporary database.
+
+```sh
+restore_backup --target-operator cnpg --target-cluster target \
+  --target-secret target-postgres --backup-object primary-s3/backups/app.dump \
+  --database-name app_restored --apply
+
+restore_backup --target-operator cnpg --target-cluster target \
+  --target-secret target-postgres --backup-object primary-s3/backups/app.dump \
+  --test-restore --apply
+
+list_backups --alias primary-s3 --prefix postgres
+
+# Interactive: lists backups, then prompts for the archive and new database name.
+restore_backup --target-operator cnpg --target-cluster target \
+  --target-secret target-postgres --database-name app_restored --apply
+```
+
+`migration_preflight` runs the same safety checks used automatically by every
+database migration. It inventories routine kinds/languages, extensions, large
+objects, foreign tables, replication configuration, event triggers, security
+labels, source owners, target contents, templates, and database settings. It is
+read-only; blockers must be resolved before migration.
+
+```sh
+migration_preflight --source-operator crunchy --source-cluster source \
+  --source-database app --target-operator cnpg --target-cluster target \
+  --target-database app --source-schema public --target-schema orders
+```
+
+`migration_verify` checks application table row counts, column shapes, table
+owners, and extension inventories. Run it while writes are paused if you need a
+meaningful row-count comparison.
+
+```sh
+migration_verify --source-operator crunchy --source-cluster source \
+  --source-database app --target-operator cnpg --target-cluster target \
+  --target-database app --source-schema public --target-schema orders \
+  --owner app
+```
+
+`database_inventory` lists database owners and sizes, application schemas,
+installed extensions, and login/privilege attributes for roles. `database_health`
+reports connection counts, long-running work, blocked sessions, replication
+status, and vacuum/analyze statistics. These commands are read-only.
+
+```sh
+database_inventory --source-operator cnpg --source-cluster target \
+  --source-secret target-postgres --source-database postgres
+
+database_health --source-operator crunchy --source-cluster source \
+  --source-secret source-admin --source-database postgres
+```
+
+`drop_database` refuses to remove the current, template, or `postgres`
+database. It refuses active connections unless `--terminate-sessions` is
+provided, then still requires `--apply` or interactive confirmation.
+
+```sh
+drop_database --source-operator cnpg --source-cluster target \
+  --source-secret target-postgres --source-database postgres \
+  --database-name retired_app --apply
+```
+
+`pitr_restore` creates a **new cluster** using the source operator's physical
+base-backup and WAL archive configuration. The logical dumps produced by
+`backup` are not PITR archives. The source must have a usable physical backup
+before the requested timestamp and all WAL through the target time. CNPG native
+Barman storage and the CNPG Barman Cloud plugin are supported; Crunchy uses the
+selected pgBackRest repository. It prints the generated resource before asking
+for confirmation.
+
+```sh
+pitr_restore --source-operator cnpg --source-cluster orders-db \
+  --restore-cluster orders-db-recovery \
+  --target-time 2026-12-13T14:30:00Z --apply
+
+pitr_restore --source-operator crunchy --source-cluster orders-db \
+  --restore-cluster orders-db-recovery --repo repo1 \
+  --target-time 2026-12-13T14:30:00Z --apply
+```
+
+PITR creation requires this additional, namespace-scoped permission:
+
+```yaml
+automation:
+  enabled: true
+  namespaces:
+    databases:
+      pitrRestore: true
+      secrets:
+        - orders-db-backup
+        - orders-db-pguser-app
+```

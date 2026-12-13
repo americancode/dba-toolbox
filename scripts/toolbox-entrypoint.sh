@@ -56,9 +56,8 @@ prepare_custom_ca_certificates() {
   done < <(find "$source_dir" -type f -print0)
 }
 
-# Refresh certificates at startup so certificates mounted into the container
-# are available to PostgreSQL, MinIO, and other TLS clients. The image grants
-# the backup user ownership of /etc/ssl/certs during the image build.
+# Refresh the system trust store at startup for MinIO and other TLS clients.
+# The image grants the backup user ownership of /etc/ssl/certs.
 prepare_custom_ca_certificates
 update-ca-certificates
 
@@ -196,6 +195,7 @@ setup_postgres() {
   local user
   local password
   local sslmode
+  local sslrootcert
   local connection_string
   local service_file="${PGSERVICEFILE:-${HOME}/.pg_service.conf}"
   local pass_file="${PGPASSFILE:-${HOME}/.pgpass}"
@@ -229,6 +229,7 @@ setup_postgres() {
     user="$(getenv "${prefix}_USER")"
     password="$(getenv "${prefix}_PASSWORD")"
     sslmode="$(getenv "${prefix}_SSLMODE")"
+    sslrootcert="$(getenv "${prefix}_SSLROOTCERT")"
     connection_string="$(getenv "${prefix}_CONNECTION_STRING")"
 
     require_value "${prefix}_SERVICE" "$service_name"
@@ -255,6 +256,7 @@ setup_postgres() {
         append_pg_service_option "$next_service_file" dbname "$database"
         append_pg_service_option "$next_service_file" user "$user"
         append_pg_service_option "$next_service_file" sslmode "$sslmode"
+        append_pg_service_option "$next_service_file" sslrootcert "$sslrootcert"
         printf '\n'
       } >>"$next_service_file"
 
@@ -268,9 +270,44 @@ setup_postgres() {
   trap - RETURN
 }
 
+setup_kubernetes_cli() {
+  local service_account_dir="/var/run/secrets/kubernetes.io/serviceaccount"
+  local api_server
+
+  [ -n "${KUBECONFIG:-}" ] && return 0
+  [ -r "${service_account_dir}/token" ] || return 0
+
+  api_server="https://kubernetes.default.svc"
+  if [ -n "${KUBERNETES_SERVICE_HOST:-}" ]; then
+    api_server="https://${KUBERNETES_SERVICE_HOST}:${KUBERNETES_SERVICE_PORT:-443}"
+  fi
+
+  cat > /tmp/dba-toolbox-kubeconfig <<EOF
+apiVersion: v1
+kind: Config
+clusters:
+- name: in-cluster
+  cluster:
+    server: ${api_server}
+    certificate-authority: ${service_account_dir}/ca.crt
+users:
+- name: toolbox
+  user:
+    tokenFile: ${service_account_dir}/token
+contexts:
+- name: toolbox
+  context:
+    cluster: in-cluster
+    user: toolbox
+current-context: toolbox
+EOF
+  chmod 0600 /tmp/dba-toolbox-kubeconfig
+}
+
 main() {
   mkdir -p "$HOME"
 
+  setup_kubernetes_cli
   setup_minio
   setup_postgres
 
