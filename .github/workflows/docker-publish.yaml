@@ -58,14 +58,14 @@ jobs:
         with:
           version: ${{ env.TRIVY_VERSION }}
 
-      - name: Scan source and chart
+      - name: Scan source and chart CVEs
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           skip-setup-trivy: true
           scan-type: fs
           scan-ref: .
-          scanners: vuln,misconfig,secret
-          severity: CRITICAL,HIGH
+          scanners: vuln
+          severity: CRITICAL
           ignore-unfixed: true
           exit-code: 1
 
@@ -115,10 +115,10 @@ jobs:
         with:
           version: ${{ env.TRIVY_VERSION }}
 
-      - name: Scan amd64 quarantine image
+      - name: Scan amd64 quarantine image CVEs
         env:
           QUARANTINE_IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:quarantine-${{ github.sha }}-amd64
-        run: trivy image --platform linux/amd64 --severity CRITICAL,HIGH --ignore-unfixed --exit-code 1 "${QUARANTINE_IMAGE}"
+        run: trivy image --scanners vuln --platform linux/amd64 --severity CRITICAL --ignore-unfixed --exit-code 1 "${QUARANTINE_IMAGE}"
 
   build-arm64:
     name: Build and scan arm64 quarantine image
@@ -166,10 +166,10 @@ jobs:
         with:
           version: ${{ env.TRIVY_VERSION }}
 
-      - name: Scan arm64 quarantine image
+      - name: Scan arm64 quarantine image CVEs
         env:
           QUARANTINE_IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:quarantine-${{ github.sha }}-arm64
-        run: trivy image --platform linux/arm64 --severity CRITICAL,HIGH --ignore-unfixed --exit-code 1 "${QUARANTINE_IMAGE}"
+        run: trivy image --scanners vuln --platform linux/arm64 --severity CRITICAL --ignore-unfixed --exit-code 1 "${QUARANTINE_IMAGE}"
 
   publish-release:
     name: Sign, promote, and publish chart

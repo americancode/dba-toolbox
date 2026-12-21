@@ -649,7 +649,7 @@ missing key is logged.
 
 ## Kubernetes database automation
 
-The image includes PostgreSQL 19 clients from Alpine 3.25 and the AIStor Client
+The image includes PostgreSQL 19 clients from Alpine 3.25.1 and the AIStor Client
 11.0.0-edge. The build verifies the MinIO binary checksum for each architecture.
 The usual MinIO alias configuration, bucket mapping file, and system CA store
 also apply to the backup command.
